@@ -16,7 +16,38 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
-const DEFAULT_PROMPT = "Realistic anime style portrait, cel-shaded skin tones, clean ink outlines, vibrant but natural colors, cinematic lighting, soft background depth of field, Miles Morales Spider-Verse aesthetic, high detail on facial features, sharp eyes, smooth skin with subtle shading, professional photography composition, 4k, detailed hair strands";
+const DEFAULT_PROMPT = "Realistic anime style portrait, cel-shaded skin tones, clean ink outlines, vibrant but natural colors, cinematic lighting, soft background depth of field, Miles Morales Spider-Verse aesthetic, high detail on facial features, sharp eyes, smooth skin with subtle shading, professional photography composition, detailed hair strands";
+
+// Utility to resize image before sending to AI
+const resizeImage = (base64Str: string, maxWidth = 1024, maxHeight = 1024): Promise<string> => {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = base64Str;
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      let width = img.width;
+      let height = img.height;
+
+      if (width > height) {
+        if (width > maxWidth) {
+          height *= maxWidth / width;
+          width = maxWidth;
+        }
+      } else {
+        if (height > maxHeight) {
+          width *= maxHeight / height;
+          height = maxHeight;
+        }
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx?.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', 0.8));
+    };
+  });
+};
 
 export default function App() {
   const [originalImage, setOriginalImage] = useState<string | null>(null);
@@ -65,9 +96,12 @@ export default function App() {
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
       
+      // Resize image to max 1024px to speed up processing
+      const resizedBase64 = await resizeImage(originalImage);
+      
       // Extract base64 data and mime type
-      const base64Data = originalImage.split(',')[1];
-      const mimeType = originalImage.split(';')[0].split(':')[1];
+      const base64Data = resizedBase64.split(',')[1];
+      const mimeType = resizedBase64.split(';')[0].split(':')[1];
 
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-flash-image',
