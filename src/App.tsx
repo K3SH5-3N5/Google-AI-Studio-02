@@ -16,10 +16,10 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
-const DEFAULT_PROMPT = "Realistic anime style portrait, cel-shaded skin tones, clean ink outlines, vibrant but natural colors, cinematic lighting, soft background depth of field, Miles Morales Spider-Verse aesthetic, high detail on facial features, sharp eyes, smooth skin with subtle shading, professional photography composition, detailed hair strands";
+const DEFAULT_PROMPT = "Realistic anime style illustration, preserve the entire composition and scene layout exactly as in the original image, maintain the positions of all subjects even if they are at the edges of the frame, keep the table and background structure, cel-shaded skin tones, clean ink outlines, vibrant but natural colors, cinematic lighting, soft background depth of field, Miles Morales Spider-Verse aesthetic, high detail on facial features, sharp eyes, smooth skin with subtle shading, professional photography composition, detailed hair strands";
 
 // Utility to resize image before sending to AI
-const resizeImage = (base64Str: string, maxWidth = 1024, maxHeight = 1024): Promise<string> => {
+const resizeImage = (base64Str: string, maxWidth = 768, maxHeight = 768): Promise<string> => {
   return new Promise((resolve) => {
     const img = new Image();
     img.src = base64Str;
@@ -51,6 +51,7 @@ const resizeImage = (base64Str: string, maxWidth = 1024, maxHeight = 1024): Prom
 
 export default function App() {
   const [originalImage, setOriginalImage] = useState<string | null>(null);
+  const [originalFileName, setOriginalFileName] = useState<string>("anime-portrait");
   const [transformedImage, setTransformedImage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,18 +60,23 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadingMessages = [
-    "Analyzing facial features...",
-    "Applying cel-shading layers...",
-    "Inking clean outlines...",
-    "Adjusting cinematic lighting...",
+    "Analyzing full scene composition...",
+    "Mapping subjects at frame edges...",
+    "Preserving table and background layout...",
+    "Applying cel-shading to all subjects...",
+    "Inking clean outlines across the frame...",
+    "Adjusting cinematic lighting for the scene...",
     "Rendering Spider-Verse aesthetic...",
-    "Finalizing high-detail textures...",
-    "Polishing facial features..."
+    "Polishing facial details for everyone..."
   ];
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
+      // Get filename without extension
+      const fileName = file.name.split('.').slice(0, -1).join('.') || 'anime-portrait';
+      setOriginalFileName(fileName);
+      
       const reader = new FileReader();
       reader.onloadend = () => {
         setOriginalImage(reader.result as string);
@@ -155,7 +161,7 @@ export default function App() {
     if (!transformedImage) return;
     const link = document.createElement('a');
     link.href = transformedImage;
-    link.download = 'anime-portrait.png';
+    link.download = `${originalFileName}-Spider-Verse-Anime.png`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
