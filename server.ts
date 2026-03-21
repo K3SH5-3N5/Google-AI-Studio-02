@@ -32,6 +32,7 @@ interface ProgressState {
   startedAt: number;
   originalBase64: string; // resized source image — needed for bg compositing
   originalMime: string;
+  skipComposite: boolean; // skip bg lock when creative mode or non-lock theme
   step: number;
   maxSteps: number;
   nodeLabel: string;
@@ -64,15 +65,40 @@ const NODE_LABELS: Record<string, string> = {
 
 // ─── Workflow builder ─────────────────────────────────────────────────────────
 
-function buildWorkflow(uploadedFilename: string, prompt: string, denoise: number) {
+const NEG_BASE =
+  'extra fingers, missing fingers, deformed hands, mutated hands, too many fingers, fused fingers, ' +
+  'poorly drawn hands, malformed limbs, disfigured, distorted face, altered background, changed background, ' +
+  'modified scenery, Chinese text, Japanese text, Korean text, watermark, signature, logo, ' +
+  'doll, dolls, figurine, mannequin, puppet, toy, action figure, plastic figure, headless, ' +
+  'decapitated, missing head, no head, truncated head, cropped head, faceless';
+
+const NEG_CHARS =
+  'extra person, additional people, new characters, added strangers, unexpected figures, ' +
+  'added children, added partner, added crowd, people added to background';
+
+function buildWorkflow(uploadedFilename: string, prompt: string, denoise: number, allowExtraChars = false, gender: 'auto' | 'male' | 'female' = 'auto') {
+  const genderPos: Record<string, string> = {
+    male:   'masculine male man character, strong male facial features, male face',
+    female: 'feminine female woman character, delicate female facial features, female face',
+  };
+  const genderNeg: Record<string, string> = {
+    male:   'female, woman, girl, feminine face, feminine features',
+    female: 'male, man, boy, masculine face, masculine features',
+  };
+
+  const positivePrompt = gender !== 'auto' ? `${prompt}, ${genderPos[gender]}` : prompt;
+  const negChars       = allowExtraChars ? '' : `, ${NEG_CHARS}`;
+  const negGender      = gender !== 'auto' ? `, ${genderNeg[gender]}` : '';
+  const negativePrompt = `${NEG_BASE}${negChars}${negGender}`;
+
   return {
     '1':  { class_type: 'UNETLoader',     inputs: { unet_name: MODEL, weight_dtype: 'fp8_e4m3fn' } },
     '2':  { class_type: 'DualCLIPLoader', inputs: { clip_name1: CLIP1, clip_name2: CLIP2, type: 'flux' } },
     '3':  { class_type: 'VAELoader',      inputs: { vae_name: VAE } },
     '4':  { class_type: 'LoadImage',      inputs: { image: uploadedFilename } },
     '5':  { class_type: 'VAEEncode',      inputs: { pixels: ['4', 0], vae: ['3', 0] } },
-    '6':  { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['2', 0] } },
-    '6b': { class_type: 'CLIPTextEncode', inputs: { text: 'extra fingers, missing fingers, deformed hands, mutated hands, too many fingers, fused fingers, poorly drawn hands, malformed limbs, disfigured, distorted face, altered background, changed background, modified scenery, Chinese text, Japanese text, Korean text, watermark, signature, logo', clip: ['2', 0] } },
+    '6':  { class_type: 'CLIPTextEncode', inputs: { text: positivePrompt, clip: ['2', 0] } },
+    '6b': { class_type: 'CLIPTextEncode', inputs: { text: negativePrompt, clip: ['2', 0] } },
     '7':  { class_type: 'FluxGuidance',   inputs: { conditioning: ['6', 0], guidance: 3.5 } },
     '8':  {
       class_type: 'KSampler',
@@ -195,17 +221,22 @@ async function completeJob(state: ProgressState, promptId: string, ws?: WebSocke
   try {
     const { imageBase64: stylizedBase64 } = await fetchResultImage(promptId);
 
-    // Background lock: composite stylized foreground over original background
-    state.nodeLabel = 'Locking background...';
     let finalBase64 = stylizedBase64;
     let finalMime   = 'image/png';
-    try {
-      const composited = await compositeBackground(state.originalBase64, state.originalMime, stylizedBase64);
-      finalBase64 = composited.imageBase64;
-      finalMime   = composited.imageMime;
-      console.log(`[${promptId}] background composite complete`);
-    } catch (compErr: any) {
-      console.warn(`[${promptId}] background composite failed, returning raw result: ${compErr.message}`);
+
+    if (state.skipComposite) {
+      console.log(`[${promptId}] background composite skipped (creative mode or custom theme)`);
+    } else {
+      // Background lock: composite stylized foreground over original background
+      state.nodeLabel = 'Locking background...';
+      try {
+        const composited = await compositeBackground(state.originalBase64, state.originalMime, stylizedBase64);
+        finalBase64 = composited.imageBase64;
+        finalMime   = composited.imageMime;
+        console.log(`[${promptId}] background composite complete`);
+      } catch (compErr: any) {
+        console.warn(`[${promptId}] background composite failed, returning raw result: ${compErr.message}`);
+      }
     }
 
     state.imageBase64 = finalBase64;
@@ -268,25 +299,39 @@ function watchProgress(promptId: string, clientId: string) {
     console.warn(`[${promptId}] Could not open WebSocket — relying on history fallback`);
   }
 
-  // --- History fallback: polls every 3s in case WS misses completion ---
+  // --- History + queue fallback: polls every 1.5s in case WS misses completion ---
   const fallback = setInterval(async () => {
     if (state.done) { clearInterval(fallback); return; }
     try {
+      // Primary check: entry in /history means ComfyUI finished (history is only written after completion)
       const hist  = await (await fetch(`${COMFYUI_URL}/history/${promptId}`)).json() as Record<string, any>;
       const entry = hist[promptId];
-      if (!entry?.status?.completed) return;
 
-      clearInterval(fallback);
-      if (entry.status.status_str === 'error') {
-        state.error = `ComfyUI error: ${JSON.stringify(entry.status.messages ?? [])}`;
-        state.done  = true;
-        ws?.close();
-      } else if (!state.done) {
-        console.log(`[${promptId}] caught via history fallback`);
-        await completeJob(state, promptId, ws ?? undefined);
+      if (entry) {
+        clearInterval(fallback);
+        if (entry?.status?.status_str === 'error') {
+          state.error = `ComfyUI error: ${JSON.stringify(entry.status.messages ?? [])}`;
+          state.done  = true;
+          ws?.close();
+        } else if (!state.done) {
+          console.log(`[${promptId}] caught via history fallback`);
+          await completeJob(state, promptId, ws ?? undefined);
+        }
+        return;
+      }
+
+      // Secondary check: if promptId is no longer in queue_running or queue_pending,
+      // ComfyUI finished but history may not be written yet — retry history immediately
+      const queue       = await (await fetch(`${COMFYUI_URL}/queue`)).json() as Record<string, any>;
+      const running     = (queue.queue_running ?? []).flat();
+      const pending     = (queue.queue_pending ?? []).flat();
+      const stillQueued = [...running, ...pending].some((item: any) => item === promptId || item?.[1] === promptId);
+      if (!stillQueued) {
+        // Not in queue + not in history yet — ComfyUI may be writing, retry next tick
+        console.log(`[${promptId}] not in queue, awaiting history write...`);
       }
     } catch { /* transient fetch error — will retry */ }
-  }, 3_000);
+  }, 1_500);
 
   setTimeout(() => clearInterval(fallback), 15 * 60 * 1000);
 }
@@ -295,25 +340,31 @@ function watchProgress(promptId: string, clientId: string) {
 
 app.post('/api/queue', async (req, res) => {
   try {
-    const { imageBase64, mimeType, prompt, denoise = 0.55 } = req.body as {
+    const { imageBase64, mimeType, prompt, denoise = 0.55, backgroundPrompt = '', skipComposite = false, allowExtraChars = false, gender = 'auto' } = req.body as {
       imageBase64: string; mimeType: string; prompt: string; denoise?: number;
+      backgroundPrompt?: string; skipComposite?: boolean; allowExtraChars?: boolean;
+      gender?: 'auto' | 'male' | 'female';
     };
     if (!imageBase64 || !prompt) {
       res.status(400).json({ error: 'Missing imageBase64 or prompt' });
       return;
     }
 
+    // Append background theme prompt if provided
+    const fullPrompt = backgroundPrompt ? `${prompt}, ${backgroundPrompt}` : prompt;
+
     // clientId ties the WS subscription to this specific queue request
     const clientId = randomUUID();
 
     const uploadedName = await uploadImage(imageBase64, mimeType);
-    const workflow     = buildWorkflow(uploadedName, prompt, denoise);
+    const workflow     = buildWorkflow(uploadedName, fullPrompt, denoise, allowExtraChars, gender);
     const promptId     = await queueWorkflow(workflow, clientId); // ← pass clientId
 
     progressStore.set(promptId, {
       startedAt:      Date.now(),
       originalBase64: imageBase64,
       originalMime:   mimeType,
+      skipComposite,
       step: 0, maxSteps: 20, pct: 0, nodeLabel: 'Queued...', done: false,
     });
     scheduleCleanup(promptId);
